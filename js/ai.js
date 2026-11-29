@@ -140,6 +140,20 @@ export function executeTool(app, name, args = {}) {
 
 const MAX_STEPS = 10;
 
+// Turn a failed call into a message that says who failed and what to do next.
+function describeFailure(status, data, bodyText) {
+  if (data?.error?.message) {
+    const m = data.error.message;
+    if (status === 429) return `${m} (HTTP 429: the Gemini rate limit for this key was reached. Wait a minute and send again.)`;
+    if (status === 503) return `${m} (HTTP 503: Gemini is overloaded right now. Send the question again.)`;
+    return data.error.status ? `${m} (HTTP ${status} ${data.error.status})` : m;
+  }
+  // No JSON error body: the reply came from the hosting platform, not from our function or Gemini.
+  const snippet = bodyText.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (status === 504) return `The hosting platform stopped the request before the model answered (HTTP 504, function timeout). Send the question again; if it repeats, check the function log for /api/chat.${snippet ? ` Platform said: ${snippet}` : ''}`;
+  return `The AI service returned HTTP ${status}.${snippet ? ` Response: ${snippet}` : ''}`;
+}
+
 // One user turn: call the model, run any tools it asks for, repeat until it answers in text.
 // `chat.contents` is the exact history sent to the model; model turns are stored verbatim so
 // thought signatures on function-call parts go back unchanged, as the Gemini API requires.
@@ -153,9 +167,10 @@ export async function runTurn(app, chat, userText, onEvent) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ system_instruction: { parts: [{ text: systemPrompt(app) }] }, contents: chat.contents, tools: [{ functionDeclarations: TOOL_DECLARATIONS }] }),
     });
+    const bodyText = await res.text();
     let data;
-    try { data = await res.json(); } catch { data = null; }
-    if (!res.ok || !data) throw new Error(data?.error?.message || `The AI service returned HTTP ${res.status}.`);
+    try { data = JSON.parse(bodyText); } catch { data = null; }
+    if (!res.ok || !data) throw new Error(describeFailure(res.status, data, bodyText));
     const cand = data.candidates?.[0];
     const content = cand?.content;
     if (!content?.parts?.length) {

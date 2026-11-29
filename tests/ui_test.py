@@ -84,6 +84,16 @@ with sync_playwright() as p:
     page.fill(".chat-form textarea", "empty please"); page.click(".chat-form >> text=Send"); page.wait_for_selector(".msg.err", timeout=10000)
     check("model failure is shown, not hidden", "SAFETY" in page.inner_text("#chat"))
     page.screenshot(path=f"{SH}/7-chat-uncertainty.png")
+    def ask_expect_error(q, needle, name):
+        n = page.locator(".msg.err").count()
+        page.fill(".chat-form textarea", q); page.click(".chat-form >> text=Send")
+        page.wait_for_function(f"document.querySelectorAll('.msg.err').length > {n}", timeout=15000)
+        last = page.locator(".msg.err").last.inner_text(); check(name, needle in last, last)
+    ask_expect_error("slow one please", "did not answer within 2 seconds", "slow model: our own timeout message, not a bare 504")
+    ask_expect_error("overloaded now", "HTTP 503: Gemini is overloaded", "503 from the model is explained")
+    ask_expect_error("gateway html", "function timeout", "non-JSON 504 is explained and shows what the platform said")
+    page.fill(".chat-form textarea", "thanks, what next?"); page.click(".chat-form >> text=Send"); page.wait_for_selector("text=ok", timeout=10000)
+    check("chat still works after failures", page.locator(".msg.bot").count() >= 1)
     page.click("#chat >> text=Close")
     # 8 data page: upload modified dataset, then original, then reset
     page.click("#rail >> text=Data"); page.wait_for_selector("text=Source tables"); page.screenshot(path=f"{SH}/8-data.png", full_page=True)
@@ -103,6 +113,7 @@ with sync_playwright() as p:
     m = b.new_context(viewport={"width": 390, "height": 800}); mp = m.new_page(); mp.goto(BASE); mp.wait_for_selector(".kpi"); mp.screenshot(path=f"{SH}/9-mobile.png", full_page=False)
     check("no horizontal overflow on mobile", mp.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"), str(mp.evaluate("document.documentElement.scrollWidth")))
     b.close()
+logs = [l for l in logs if "Failed to load resource" not in l]  # the failure cases above are meant to return 5xx
 print("console problems:", logs[:10])
 print("FAILED:", fails) if fails else print("ALL UI CHECKS PASSED")
 sys.exit(1 if fails or logs else 0)

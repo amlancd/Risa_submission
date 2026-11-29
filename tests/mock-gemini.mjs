@@ -14,6 +14,7 @@ createServer(async (req, res) => {
   const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
   appendFileSync(LOG, JSON.stringify({ url: req.url, key: req.headers['x-goog-api-key'], hasSystem: !!body.system_instruction?.parts?.[0]?.text, systemLen: body.system_instruction?.parts?.[0]?.text?.length, tools: body.tools?.[0]?.functionDeclarations?.map((d) => d.name), last: body.contents?.at(-1) }) + '\n');
   if (req.headers['x-goog-api-key'] !== 'test-key') return send(403, { error: { message: 'API key not valid.' } });
+  if (body.generationConfig?.thinkingConfig?.thinkingLevel !== 'low') return send(400, { error: { message: 'mock expects thinkingLevel low', status: 'INVALID_ARGUMENT' } });
   for (const c of body.contents) if (c.role === 'model') for (const p of c.parts) if (p.functionCall && !p.thoughtSignature) return send(400, { error: { message: 'Function call is missing a thought_signature in functionCall parts.' } });
   const last = body.contents.at(-1);
   const fr = last.parts.find((p) => p.functionResponse)?.functionResponse;
@@ -34,5 +35,8 @@ createServer(async (req, res) => {
   if (/colleges/i.test(userText)) return send(200, call('query_data', { table: 'people', group_by: ['college'], aggregations: [{ fn: 'count' }] }));
   if (/App event/.test(userText)) return send(200, text('Noted the confirmation: ' + userText.split('\n')[0]));
   if (/empty/i.test(userText)) return send(200, { candidates: [{ finishReason: 'SAFETY' }] });
+  if (/slow/i.test(userText)) { await new Promise((r) => setTimeout(r, 4000)); return send(200, text('late answer')); }
+  if (/overloaded/i.test(userText)) return send(503, { error: { code: 503, message: 'The model is overloaded. Please try again later.', status: 'UNAVAILABLE' } });
+  if (/gateway/i.test(userText)) { res.writeHead(504, { 'Content-Type': 'text/html' }); return res.end('<html><body><h1>504 Gateway Timeout</h1></body></html>'); }
   return send(200, call('get_campaign_performance', {}));
 }).listen(Number(process.env.MOCK_PORT || 3112), () => console.log('mock gemini up'));
