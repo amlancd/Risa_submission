@@ -19,20 +19,20 @@ Throughout this document **Fact** means a number computed from the supplied data
 No dependencies and no build step. Node 20 or newer.
 
 ```bash
-GEMINI_API_KEY=your_key node dev-server.mjs     # http://localhost:3000
+NVIDIA_API_KEY=nvapi-your_key node dev-server.mjs     # http://localhost:3000
 npm test                                         # engine tests against the dataset
 ```
 
-Without `GEMINI_API_KEY` everything works except the analyst, which says the key is missing.
+Without `NVIDIA_API_KEY` everything works except the analyst, which says the key is missing.
 
 ### Deploy (Vercel, free tier)
 
-1. Create a free Gemini API key in Google AI Studio (Get API key).
+1. Create a free NVIDIA API key at build.nvidia.com (sign in, then generate a key; it starts with `nvapi-`).
 2. Push this folder to a GitHub repository and import it at vercel.com (New Project). Framework preset: **Other**. Leave build command and output directory empty.
-3. In Project > Settings > Environment Variables add `GEMINI_API_KEY`. Optional: `GEMINI_MODEL` (default `gemini-3.8-flash`), `GEMINI_THINKING_LEVEL` (default `low`), `GEMINI_TIMEOUT_MS` (default `50000`).
+3. In Project > Settings > Environment Variables add `NVIDIA_API_KEY`. Optional: `NVIDIA_MODEL` (default `nvidia/nemotron-3-super-120b-a12b`), `NVIDIA_REASONING` (`off`, `low`, `high` or `default`; default `low`), `NVIDIA_TIMEOUT_MS` (default `50000`).
 4. Deploy, open the URL, click **Ask the analyst**. The header should read "connected".
 
-`index.html` is served as a static site and `api/chat.js` becomes one serverless function that forwards the conversation to Gemini so the key never reaches the browser. `vercel.json` pins the framework preset to Other and gives that function 60 seconds.
+`index.html` is served as a static site and `api/chat.js` becomes one serverless function that forwards the conversation to NVIDIA's hosted NIM API (OpenAI-compatible chat completions) so the key never reaches the browser. `vercel.json` pins the framework preset to Other and gives that function 60 seconds.
 
 ### Five-minute demo script
 
@@ -228,7 +228,7 @@ js/xlsx-import.js           reads an uploaded dataset .xlsx with browser built-i
 js/charts.js                SVG charts
 js/ai.js                    analyst: tool definitions, tool execution, model loop
 js/app.js                   UI
-api/chat.js                 serverless proxy to the Gemini API
+api/chat.js                 serverless proxy to NVIDIA's NIM chat completions API
 vercel.json                 framework preset Other, 60 s limit for api/chat.js
 data/seed.json              the original dataset, raw rows (import copies kept so de-duplication is real)
 data/Attendee Dataset (original).xlsx
@@ -264,6 +264,7 @@ The model never receives the tables. It is given nine tools that run the same en
 - **Uncertainty.** The prompt lists what the dataset does not contain (demographics, colleges, price, capacity, reasons for cancellation, unique reach, multi-touch paths and so on). A query for a missing field returns an error naming the real fields, which the model is told to report as "not in data". Answers label evidence, assumption and missing data.
 - **Execution.** `propose_tasks` and `propose_campaign_change` create nothing. They show a card; only the user's Confirm writes to the board or the campaign, and the outcome is passed back to the model on the next turn.
 - **No canned answers.** If the model or the network fails, the chat shows the error. There is no scripted fallback reply.
+- **Model.** `nvidia/nemotron-3-super-120b-a12b`, which NVIDIA describes as built for agentic reasoning and tool calling, with reasoning set to low because the tools do the arithmetic. Any tool-calling chat model on build.nvidia.com can be substituted through `NVIDIA_MODEL`.
 
 ---
 
@@ -272,30 +273,35 @@ The model never receives the tables. It is given nine tools that run the same en
 | Check | Result |
 |---|---|
 | Engine against an independent pandas computation (funnel, campaign table, snapshots at four dates, queries, edits) | 7 of 7 tests pass (`npm test`) |
-| Browser test in headless Chrome (`tests/run-ui.sh`): time travel, edit and add activity, persistence across reload, rules, targets, what-if, tasks, the full chat tool loop with task confirmation and follow-up, an unanswerable question, a model failure, a slow model, an overloaded model, a platform timeout page, re-upload of a changed dataset (2,002 visitors, new goal and budget), rejection of a malformed upload, reset, phone-width layout | 31 of 31 checks pass |
+| Browser test in headless Chrome (`tests/run-ui.sh`): time travel, edit and add activity, persistence across reload, rules, targets, what-if, tasks, the full chat tool loop with task confirmation and follow-up, hidden inline reasoning, an unanswerable question, an empty model reply, a model that recovers after two busy replies, a slow model, a persistently busy model, an HTML error page from the model host, failed turns dropped from history, chat restored after reload, re-upload of a changed dataset (2,002 visitors, new goal and budget), rejection of a malformed upload, reset, phone-width layout | 34 of 34 checks pass |
 | Dataset import | re-uploading the original .xlsx reproduces `seed.json` field for field |
 | Slide arithmetic | every figure regenerated by `strategy/model.py` |
 
-**Not tested.** The build environment had no outbound network, so two things were never exercised against the real services:
+**Not tested.** The build environment had no outbound network and no API key, so two things were never exercised against the real service:
 
-1. **The live Gemini call.** The chat loop was tested against `tests/mock-gemini.mjs`, which enforces the two protocol rules the real API documents (API key header, thought signatures echoed back on function-call parts) [S6][S7]. Request shape, model name and tool schemas follow Google's documentation as read on 29 Nov 2026, but answer quality, tool-selection behaviour and free-tier rate limits are unverified until the first deployed conversation.
-2. **The Vercel deployment.** `api/chat.js` uses the documented `GET`/`POST` function exports with `"type": "module"` [S8] and was run locally through `dev-server.mjs`, not on Vercel.
+1. **The live NVIDIA call.** The chat loop was tested against `tests/mock-nim.mjs`, which enforces the request rules taken from NVIDIA's documentation: bearer key, `stream: false` (the endpoint streams by default), OpenAI-style tool definitions, the Nemotron reasoning flags, and every tool result tied by `tool_call_id` to a call the model made [S6][S7]. Answer quality, how reliably the model chooses tools, and the free tier's rate limit (widely reported as about 40 requests a minute, not published by NVIDIA) are unverified until the first deployed conversation.
+2. **The deployed function with a real key.** The static site and the function's health check are confirmed live on Vercel (`/api/chat` answers, using the documented `GET`/`POST` exports with `"type": "module"` [S8]). The `POST` path has not yet completed a real model call there.
 
 Before submitting: deploy, run the demo script in section 1 end to end, and fix anything the real model does differently.
 
-**First live run (29 Nov 2026).** The deployed analyst connected, then the first question failed with a bare HTTP 504 and no error body, which means the hosting platform cut the request off before Gemini replied. The cause could not be confirmed from logs. Three changes followed: the proxy now asks Gemini for `low` thinking (Gemini 3 models otherwise reason at a higher level, which is slower) [S9]; it stops waiting after 50 seconds and returns a readable error; and `vercel.json` sets the function's limit to 60 seconds explicitly rather than relying on the in-file `config` export. Each call also writes one line to the function log with Gemini's status and response time.
+**Provider history (29 Nov 2026).** The first deployment used Google's Gemini API. Its first live question failed with a bare HTTP 504 from the hosting platform; after a timeout, a lower reasoning setting and readable errors were added, the next attempt returned Gemini's own HTTP 503 ("This model is currently experiencing high demand"). The analyst was then moved to NVIDIA's hosted NIM API. What carried over: a 50-second budget per call, up to three retries with exponential backoff on 429, 500, 502 and 503, an explicit 60-second function limit in `vercel.json` [S9], and one log line per call with status, attempts and duration. The NVIDIA version has not yet answered a live question.
 
 ## 9. Fallbacks in the system (all of them)
 
 | Situation | What happens |
 |---|---|
 | Browser blocks IndexedDB | The app runs in memory and shows a banner that changes will be lost when the tab closes |
-| `GEMINI_API_KEY` missing, API error, empty or blocked model reply | The chat shows the error text. Nothing is answered from a script |
+| `NVIDIA_API_KEY` missing, API error, empty model reply | The chat shows the error text. Nothing is answered from a script |
 | Model does not finish within 10 tool rounds | The turn stops with a message asking for a narrower question |
-| Gemini takes longer than 50 seconds on one call | The proxy stops waiting and the chat shows a message saying so; nothing is retried automatically |
-| `GEMINI_THINKING_LEVEL` not set | `low` is sent. Set it to `default` to send no thinking setting |
+| NVIDIA answers 429, 500, 502 or 503 | The proxy retries up to three times (after about 1, 2 and 4 seconds) within the 50-second budget, then passes the error on with the number of tries |
+| The model takes longer than 50 seconds in total | The proxy stops waiting and the chat shows a message saying so |
+| `NVIDIA_REASONING` not set | Low reasoning is requested (`enable_thinking` with `low_effort`). Set it to `default` to send no reasoning flags, for a model that rejects them |
 | The hosting platform returns an error page instead of JSON | The chat shows the status, says the platform (not the model) failed, and quotes the first 160 characters |
-| `GEMINI_MODEL` not set | Uses `gemini-3.8-flash` |
+| `NVIDIA_MODEL` not set | Uses `nvidia/nemotron-3-super-120b-a12b` |
+| The model writes its reasoning inline in `<think>` tags | The tags and their content are removed before the answer is shown or stored |
+| The model sends tool arguments that are not valid JSON | The tool is not run; the model is told to call it again with a JSON object |
+| A saved chat from the earlier Gemini version | It cannot be replayed in the new format, so the chat starts empty |
+| NVIDIA queues a request (HTTP 202) instead of answering | Reported as "send again"; the proxy does not poll for the queued result |
 | Uploaded dataset has a missing sheet or column | Rejected with the reason; the current data is left untouched |
 | A date outside the data range | Clamped to the range in the UI; tools add a note saying no data exists there |
 | A ninth or later campaign | Drawn in neutral grey, since only eight validated chart colours exist |
@@ -308,7 +314,7 @@ Before submitting: deploy, run the demo script in section 1 end to end, and fix 
 ## 10. Known limitations
 
 - **Storage is per browser.** Edits, tasks and chat live in the visitor's IndexedDB. Two reviewers do not see each other's changes, and there are no accounts. This was a deliberate trade: every reviewer gets a clean, working copy with no database to fall asleep, at the cost of shared state. A hosted database (for example Supabase) is the next step for a real team.
-- **The proxy is open.** Anyone with the URL can spend the Gemini quota. It forwards only to the configured model and caps request size, but has no auth or rate limit.
+- **The proxy is open.** Anyone with the URL can spend the NVIDIA key's rate limit. It forwards only to the configured model and caps request size, but has no auth or rate limit of its own.
 - **Person-level rows are not editable in the UI.** Campaigns, daily activity, targets, rules and tasks are. Registrations and check-ins change by uploading a dataset.
 - **Verdicts use average cost.** Marginal cost and incrementality are unknown from this data; the Decisions page and the analyst both say so.
 - **Dataset upload expects the original layout** (.xlsx, same sheet and column names). CSV upload is not supported.
@@ -320,7 +326,7 @@ Before submitting: deploy, run the demo script in section 1 end to end, and fix 
 | Tool | Use | Plan |
 |---|---|---|
 | Claude (Anthropic) | Data analysis, the target model, all application code, tests and this document, under my direction | `[your plan]` |
-| Gemini API, `gemini-3.8-flash` | The embedded analyst | Free tier (check the live rate limits in AI Studio) |
+| NVIDIA NIM API (build.nvidia.com), `nvidia/nemotron-3-super-120b-a12b` | The embedded analyst | Free developer endpoint, intended for prototyping |
 | Vercel | Hosting and the one serverless function | Hobby (free) |
 | Python (pandas, openpyxl), Node.js, Playwright | Verification and tests | Open source |
 
@@ -333,9 +339,8 @@ Nothing was reused from templates or component libraries; the app has no runtime
 - **[S3]** PheedLoop Event Data Lab Report #05, no-show rates for free and paid events: https://pheedloop.com/blog/event-data-lab-report-5
 - **[S4]** NSW Behavioural Insights Unit, reminder messages and missed appointments: https://www.nsw.gov.au/departments-and-agencies/behavioural-insights-unit/blog/using-reminders-to-cut-missed-hospital-appointments
 - **[S5]** "Using digital notifications to improve attendance in clinic: systematic review and meta-analysis" (PubMed 27798006): https://pubmed.ncbi.nlm.nih.gov/27798006/
-- **[S6]** Gemini API, function calling: https://ai.google.dev/gemini-api/docs/generate-content/function-calling
-- **[S7]** Gemini API, thought signatures: https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures
+- **[S6]** NVIDIA API reference for `nvidia/nemotron-3-super-120b-a12b` (endpoint, parameters, reasoning flags): https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3-super-120b-a12b-infer
+- **[S7]** NVIDIA NIM, function (tool) calling: https://docs.nvidia.com/nim/large-language-models/1.15.0/function-calling.html
 - **[S8]** Vercel Functions API reference: https://vercel.com/docs/functions/functions-api-reference
-- **[S9]** Gemini 3 developer guide, thinking levels: https://ai.google.dev/gemini-api/docs/generate-content/gemini-3
-- **[S10]** Vercel, configuring function duration: https://vercel.com/docs/functions/configuring-functions/duration
+- **[S9]** Vercel, configuring function duration: https://vercel.com/docs/functions/configuring-functions/duration
 - Dataset: `Attendee Dataset.xlsx`, RISA Growth APM assignment (synthetic; CampusFest 2025).

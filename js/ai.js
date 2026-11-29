@@ -139,61 +139,65 @@ export function executeTool(app, name, args = {}) {
 }
 
 const MAX_STEPS = 10;
+// Shape of the saved conversation. A chat saved in another shape cannot be replayed and is dropped.
+export const CHAT_FORMAT = 'openai-chat/1';
+// The same tool definitions in the OpenAI-compatible form NVIDIA's API takes.
+const TOOLS = TOOL_DECLARATIONS.map((d) => ({ type: 'function', function: { name: d.name, description: d.description, parameters: d.parameters } }));
 
 // Turn a failed call into a message that says who failed and what to do next.
-function describeFailure(status, data, bodyText) {
+function describeFailure(status, data, bodyText, attempts, model) {
   if (data?.error?.message) {
     const m = data.error.message;
-    if (status === 429) return `${m} (HTTP 429: the Gemini rate limit for this key was reached. Wait a minute and send again.)`;
-    if (status === 503) return `${m} (HTTP 503: Gemini is overloaded right now. Send the question again.)`;
-    return data.error.status ? `${m} (HTTP ${status} ${data.error.status})` : m;
+    const tried = attempts > 1 ? ` after ${attempts} tries` : '';
+    const which = model ? ` (${model})` : '';
+    if (status === 401 || status === 403) return `${m} (HTTP ${status}: the server's NVIDIA_API_KEY was rejected. Check the key and that this model is available to your account.)`;
+    if (status === 404) return `${m} (HTTP 404: the model${which} was not found. Check NVIDIA_MODEL on the server.)`;
+    if (status === 429) return `${m} (HTTP 429${tried}: the rate limit for this key was reached. Wait a minute and send again.)`;
+    if (status === 503) return `${m} (HTTP 503${tried}: the model${which} is busy. Send the question again in a minute; if it persists, set NVIDIA_MODEL to another model on the server.)`;
+    return status >= 400 && !m.includes(String(status)) ? `${m} (HTTP ${status})` : m;
   }
-  // No JSON error body: the reply came from the hosting platform, not from our function or Gemini.
+  // No JSON error body: the reply came from the hosting platform, not from our function or the model.
   const snippet = bodyText.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
   if (status === 504) return `The hosting platform stopped the request before the model answered (HTTP 504, function timeout). Send the question again; if it repeats, check the function log for /api/chat.${snippet ? ` Platform said: ${snippet}` : ''}`;
   return `The AI service returned HTTP ${status}.${snippet ? ` Response: ${snippet}` : ''}`;
 }
 
+// Some hosted models put their reasoning inline in <think> tags; it is not part of the answer.
+const stripThinking = (t) => String(t || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+
 // One user turn: call the model, run any tools it asks for, repeat until it answers in text.
-// `chat.contents` is the exact history sent to the model; model turns are stored verbatim so
-// thought signatures on function-call parts go back unchanged, as the Gemini API requires.
+// `chat.contents` is the message history sent to the model (OpenAI chat format); the system
+// prompt is rebuilt on every call so it always describes the current workspace.
 export async function runTurn(app, chat, userText, onEvent) {
-  const parts = [];
-  if (chat.pendingNotes?.length) { parts.push({ text: chat.pendingNotes.map((n) => `[App event] ${n}`).join('\n') }); chat.pendingNotes = []; }
-  parts.push({ text: userText });
-  chat.contents.push({ role: 'user', parts });
+  let content = userText;
+  if (chat.pendingNotes?.length) { content = chat.pendingNotes.map((n) => `[App event] ${n}`).join('\n') + '\n' + userText; chat.pendingNotes = []; }
+  chat.contents.push({ role: 'user', content });
   for (let step = 0; step < MAX_STEPS; step++) {
     const res = await fetch('api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ system_instruction: { parts: [{ text: systemPrompt(app) }] }, contents: chat.contents, tools: [{ functionDeclarations: TOOL_DECLARATIONS }] }),
+      body: JSON.stringify({ messages: [{ role: 'system', content: systemPrompt(app) }, ...chat.contents], tools: TOOLS }),
     });
     const bodyText = await res.text();
     let data;
     try { data = JSON.parse(bodyText); } catch { data = null; }
-    if (!res.ok || !data) throw new Error(describeFailure(res.status, data, bodyText));
-    const cand = data.candidates?.[0];
-    const content = cand?.content;
-    if (!content?.parts?.length) {
-      const why = data.promptFeedback?.blockReason || cand?.finishReason || 'no content';
-      throw new Error(`The model returned no answer (${why}).`);
+    if (!res.ok || !data) throw new Error(describeFailure(res.status, data, bodyText, Number(res.headers.get('x-llm-attempts')), res.headers.get('x-llm-model')));
+    const choice = data.choices?.[0];
+    const msg = choice?.message;
+    const calls = Array.isArray(msg?.tool_calls) ? msg.tool_calls.filter((c) => c?.function?.name) : [];
+    const text = stripThinking(msg?.content);
+    if (!msg || (!calls.length && !text)) throw new Error(`The model returned no answer (${choice?.finish_reason || 'no content'}).`);
+    if (!calls.length) { chat.contents.push({ role: 'assistant', content: text }); return text; }
+    // Keep only what the next request needs; ids tie each tool result to its call.
+    const kept = calls.map((c, i) => ({ id: c.id || `call_${step}_${i}`, type: 'function', function: { name: c.function.name, arguments: typeof c.function.arguments === 'string' ? c.function.arguments : JSON.stringify(c.function.arguments ?? {}) } }));
+    chat.contents.push({ role: 'assistant', content: text, tool_calls: kept });
+    for (const c of kept) {
+      const name = c.function.name;
+      let args = {}, result;
+      try { args = JSON.parse(c.function.arguments || '{}') || {}; } catch { result = { error: 'The tool arguments were not valid JSON. Call the tool again with a JSON object.' }; }
+      if (!result) { try { result = executeTool(app, name, args); } catch (e) { result = { error: `Tool failed: ${e.message}` }; } }
+      onEvent?.({ type: 'tool', name, args, ok: !result?.error, error: result?.error });
+      chat.contents.push({ role: 'tool', tool_call_id: c.id, name, content: JSON.stringify(result) });
     }
-    chat.contents.push(content);
-    const calls = content.parts.filter((p) => p.functionCall);
-    if (!calls.length) {
-      const text = content.parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('').trim();
-      return text || '(The model returned an empty answer.)';
-    }
-    const responses = [];
-    for (const p of calls) {
-      const { name, args, id } = p.functionCall;
-      let result;
-      try { result = executeTool(app, name, args || {}); } catch (e) { result = { error: `Tool failed: ${e.message}` }; }
-      onEvent?.({ type: 'tool', name, args: args || {}, ok: !result?.error, error: result?.error });
-      const fr = { name, response: { result } };
-      if (id) fr.id = id;
-      responses.push({ functionResponse: fr });
-    }
-    chat.contents.push({ role: 'user', parts: responses });
   }
   throw new Error(`Stopped after ${MAX_STEPS} tool rounds without a final answer. Try a narrower question.`);
 }

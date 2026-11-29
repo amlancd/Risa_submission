@@ -1,4 +1,4 @@
-"""End-to-end browser test of the Growth Center against a scripted mock of the Gemini API.
+"""End-to-end browser test of the Growth Center against a scripted mock of NVIDIA's chat completions API.
 Run with tests/run-ui.sh (needs Python with playwright + openpyxl and a Chrome binary).
 It drives the real UI: time travel, edits, persistence across reload, rules, targets, tasks,
 the chat tool loop with task confirmation, an unanswerable question, a model failure,
@@ -71,6 +71,7 @@ with sync_playwright() as p:
     page.click("#open-chat"); page.wait_for_selector("text=connected"); 
     page.click("text=Which campaigns should we scale, change or stop, and why?"); page.wait_for_selector(".proposal", timeout=15000)
     c = page.inner_text("#chat"); check("chat answer + proposal card + lookup trace", "Proposed tasks (2)" in c and "data lookup" in c and "Stop:" in c, c[-500:])
+    check("inline <think> reasoning is not shown", "hidden reasoning" not in c)
     page.screenshot(path=f"{SH}/6-chat-proposal.png")
     before = page.evaluate("window.__app.ws.db.tasks.length")
     page.click(".proposal >> text=Confirm"); page.wait_for_timeout(300)
@@ -82,18 +83,24 @@ with sync_playwright() as p:
     page.fill(".chat-form textarea", "Which colleges did most attendees come from?"); page.click(".chat-form >> text=Send"); page.wait_for_selector("text=Not in data", timeout=10000)
     check("unanswerable question surfaces the missing field", 'no field "college"' in page.inner_text("#chat"))
     page.fill(".chat-form textarea", "empty please"); page.click(".chat-form >> text=Send"); page.wait_for_selector(".msg.err", timeout=10000)
-    check("model failure is shown, not hidden", "SAFETY" in page.inner_text("#chat"))
+    check("model failure is shown, not hidden", "returned no answer (length)" in page.inner_text("#chat"))
     page.screenshot(path=f"{SH}/7-chat-uncertainty.png")
     def ask_expect_error(q, needle, name):
         n = page.locator(".msg.err").count()
         page.fill(".chat-form textarea", q); page.click(".chat-form >> text=Send")
-        page.wait_for_function(f"document.querySelectorAll('.msg.err').length > {n}", timeout=15000)
+        page.wait_for_function(f"document.querySelectorAll('.msg.err').length > {n}", timeout=30000)
         last = page.locator(".msg.err").last.inner_text(); check(name, needle in last, last)
-    ask_expect_error("slow one please", "did not answer within 2 seconds", "slow model: our own timeout message, not a bare 504")
-    ask_expect_error("overloaded now", "HTTP 503: Gemini is overloaded", "503 from the model is explained")
-    ask_expect_error("gateway html", "function timeout", "non-JSON 504 is explained and shows what the platform said")
-    page.fill(".chat-form textarea", "thanks, what next?"); page.click(".chat-form >> text=Send"); page.wait_for_selector("text=ok", timeout=10000)
-    check("chat still works after failures", page.locator(".msg.bot").count() >= 1)
+    page.fill(".chat-form textarea", "flaky model"); page.click(".chat-form >> text=Send"); page.wait_for_selector("text=Recovered after two overload replies", timeout=20000)
+    check("two 503s are retried and the third attempt answers", page.locator(".msg.err").count() == 1)
+    ask_expect_error("slow one please", "did not answer within 12 seconds", "slow model: our own timeout message, not a bare 504")
+    ask_expect_error("overloaded now", "No capacity available for this function right now. (HTTP 503 after 4 tries", "persistent 503 is retried 3 times, then explained with NVIDIA's own detail")
+    ask_expect_error("gateway html", "NVIDIA returned HTTP 504 with no readable error. First part of the response: 504 Gateway Timeout", "an HTML error page from the model host is reported readably")
+    page.fill(".chat-form textarea", "hello again"); page.click(".chat-form >> text=Send"); page.wait_for_selector("text=Plain answer with no tools", timeout=10000)
+    hist = page.evaluate("window.__app.chat.contents.map(m => m.role).join(',')")
+    check("failed turns are dropped from the history sent to the model", hist == "user,assistant,tool,assistant,user,assistant,user,assistant", hist)
+    page.reload(); page.wait_for_selector("#view h1"); page.click("#open-chat"); page.wait_for_selector("text=Plain answer with no tools")
+    page.fill(".chat-form textarea", "hello again"); page.click(".chat-form >> text=Send"); page.wait_for_function("document.querySelectorAll('.msg.bot').length >= 4", timeout=10000)
+    check("chat survives a reload and continues", page.locator(".msg.err").count() == 4)
     page.click("#chat >> text=Close")
     # 8 data page: upload modified dataset, then original, then reset
     page.click("#rail >> text=Data"); page.wait_for_selector("text=Source tables"); page.screenshot(path=f"{SH}/8-data.png", full_page=True)

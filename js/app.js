@@ -2,7 +2,7 @@
 import * as E from './engine.js';
 import * as Store from './store.js';
 import * as C from './charts.js';
-import { runTurn } from './ai.js';
+import { runTurn, CHAT_FORMAT } from './ai.js';
 import { parseDatasetXlsx } from './xlsx-import.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -311,7 +311,7 @@ function renderChat() {
   const el = $('#chat');
   if (el.hidden) return;
   const c = app.chat;
-  const status = !app.ai.checked ? 'checking connection…' : app.ai.ok && app.ai.key ? `connected · ${esc(app.ai.model)}` : app.ai.ok ? 'server has no GEMINI_API_KEY' : 'AI endpoint not reachable';
+  const status = !app.ai.checked ? 'checking connection…' : app.ai.ok && app.ai.key ? `connected · ${esc(app.ai.model)}` : app.ai.ok ? 'server has no NVIDIA_API_KEY' : 'AI endpoint not reachable';
   el.innerHTML = `
     <div class="chat-head"><div style="flex:1"><h2>Growth analyst</h2><small>Answers from this workspace as of ${esc(app.asOf)} · ${status}</small></div><button class="btn small" data-action="new-chat">New chat</button><button class="btn small" data-action="toggle-chat" aria-label="Close analyst">Close</button></div>
     <div class="chat-log" id="chat-log">
@@ -344,7 +344,7 @@ async function ask(text) {
   c.busy = false; app.turn = null;
   saveChat(); renderChat();
 }
-function saveChat() { app.ws.chat = { contents: app.chat.contents, messages: app.chat.messages, pendingNotes: app.chat.pendingNotes, proposals: [...app.proposals.values()] }; Store.saveChat(app.ws); }
+function saveChat() { app.ws.chat = { format: CHAT_FORMAT, contents: app.chat.contents, messages: app.chat.messages, pendingNotes: app.chat.pendingNotes, proposals: [...app.proposals.values()] }; Store.saveChat(app.ws); }
 async function resolveProposal(id, confirm) {
   const p = app.proposals.get(id);
   if (!p || p.status !== 'pending') return;
@@ -572,7 +572,8 @@ window.addEventListener('hashchange', route);
     app.ws = await Store.loadWorkspace();
     refresh();
     app.asOf = app.ctx.maxDate;
-    if (app.ws.chat?.messages) { app.chat = { contents: app.ws.chat.contents || [], messages: app.ws.chat.messages, pendingNotes: app.ws.chat.pendingNotes || [], busy: false }; app.proposals = new Map((app.ws.chat.proposals || []).map((p) => [p.id, p])); }
+    // a chat saved in an older format cannot be replayed, so it starts fresh
+    if (app.ws.chat?.messages && app.ws.chat.format === CHAT_FORMAT) { app.chat = { contents: app.ws.chat.contents || [], messages: app.ws.chat.messages, pendingNotes: app.ws.chat.pendingNotes || [], busy: false }; app.proposals = new Map((app.ws.chat.proposals || []).map((p) => [p.id, p])); }
     route();
     if (!app.ws) return;
     render();

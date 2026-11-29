@@ -1,5 +1,5 @@
 // Local development server: serves the static app and mounts api/chat.js at /api/chat,
-// the same way Vercel does. No dependencies.  Usage:  GEMINI_API_KEY=... node dev-server.mjs
+// the same way Vercel does. No dependencies.  Usage:  NVIDIA_API_KEY=nvapi-... node dev-server.mjs
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
